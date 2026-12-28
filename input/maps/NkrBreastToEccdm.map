@@ -1,0 +1,589 @@
+map "https://iknl.nl/fhir/StructureMap/NkrBreastToEccdm" = "NkrBreastToEccdm"
+
+// ==============================================================================================
+// DRAFT. Runs in the HL7 Java validator 7.0.10 (transform, -version 4.0). Output not yet validated
+// against the ECCDM profiles. Profiles: hl7-eu/cancer-common, branch fhir-profiles-initial
+// (commit 88c1708). Source model: NkrBreastSyntheticRow.fsh. ConceptMaps: NkrConceptMaps.fsh.
+//
+// Conventions
+//   * One source row -> one transaction Bundle, PUT with deterministic ids so a re-run is idempotent.
+//     FHIR ids may not contain "_", so key_nkr / key_eid are rewritten ("FAKE_PATIENT_1" -> "FAKE-PATIENT-1").
+//   * Ids:  Patient/{pid}, Condition/{cid}, BodyStructure/{cid}-site, Observation/{cid}-histology,
+//           Observation/{cid}-ctnm, Observation/{cid}-ptnm, Observation/{cid}-followup,
+//           Procedure/{cid}-surgery, -okd, -swk, -mari, -reconstr, -chemo-pre, -chemo-post, ...
+//   * Dates: the synthetic file only has incidence YEAR. dx = incdat if present, else 1 July of incjr
+//     (IMPUTED). Vital-status date = dx + vit_stat_int days. Treatment dates do not exist in the
+//     file: required date elements get the data-absent-reason extension instead of a value.
+//   * Codes the ECCDM needs but NKR does not hold (intent, evidence of disease, cause of death)
+//     are filled with data-absent-reason, or by the explicit heuristic noted at the rule.
+//
+// Limits of the validator's engine that shape this map
+//   * A rule can have only one source, so two source fields are combined with nested rules.
+//   * A group call takes variables only, so a fixed value is first given a name:
+//     src -> append('okd') as suffix then ExtraSurgery(src, suffix, ...). A bare 'okd' as suffix
+//     is read as the name of a variable, hence append().
+// ==============================================================================================
+
+uses "https://iknl.nl/fhir/StructureDefinition/NkrBreastSyntheticRow" alias NkrRow as source
+uses "http://hl7.org/fhir/StructureDefinition/Bundle" alias Bundle as target
+uses "http://hl7.org/fhir/StructureDefinition/Patient" alias Patient as target
+uses "http://hl7.org/fhir/StructureDefinition/Condition" alias Condition as target
+uses "http://hl7.org/fhir/StructureDefinition/BodyStructure" alias BodyStructure as target
+uses "http://hl7.org/fhir/StructureDefinition/Observation" alias Observation as target
+uses "http://hl7.org/fhir/StructureDefinition/Procedure" alias Procedure as target
+
+// ----------------------------------------------------------------------------------------------
+// Entry point
+// ----------------------------------------------------------------------------------------------
+group NkrRowToBundle(source src : NkrRow, target bundle : Bundle) {
+  src -> bundle.type = 'transaction' "bundleType";
+
+  // The engine allows one source per rule, so the two keys are read by two nested rules.
+  src.key_nkr as kp -> evaluate(kp, $this.replace('_', '-')) as pid then {
+  src.key_eid as ke
+      -> evaluate(ke, $this.replace('_', '-')) as cid,
+         evaluate(src, iif(incdat.exists(), incdat, (incjr.toString() + '-07-01').toDate())) as dx
+      then {
+    // --- Patient --------------------------------------------------------------------------
+    src -> bundle.entry as e, e.resource = create('Patient') as pat then {
+      src then Patient(src, pid, dx, pat) "patient";
+      src -> append('Patient/', pid) as url then Entry(url, e) "entry";
+    } "patientEntry";
+
+    // --- BodyStructure (primary site + laterality; target of the core bodySite extension) -----
+    src -> bundle.entry as e, e.resource = create('BodyStructure') as bs then {
+      src then BodySite(src, pid, cid, bs) "bodySite";
+      src -> append('BodyStructure/', cid, '-site') as url then Entry(url, e) "entry";
+    } "bodySiteEntry";
+
+    // --- Condition (CancerConditionAtDiagnosisEuCcm) --------------------------------------
+    src -> bundle.entry as e, e.resource = create('Condition') as cond then {
+      src then Condition(src, pid, cid, dx, cond) "condition";
+      src -> append('Condition/', cid) as url then Entry(url, e) "entry";
+    } "conditionEntry";
+
+    // --- Histology / behaviour Observation ----------------------------------------------
+    src -> bundle.entry as e, e.resource = create('Observation') as obs then {
+      src then Histology(src, pid, cid, dx, obs) "histology";
+      src -> append('Observation/', cid, '-histology') as url then Entry(url, e) "entry";
+    } "histologyEntry";
+
+    // --- Clinical TNM (only when at least one of cT/cN/cM is recorded) --------------------
+    src where (ct.exists() or cn.exists() or cm.exists()) -> bundle.entry as e, e.resource = create('Observation') as obs then {
+      src then ClinicalStage(src, pid, cid, dx, obs) "ctnm";
+      src -> append('Observation/', cid, '-ctnm') as url then Entry(url, e) "entry";
+    } "ctnmEntry";
+
+    // --- Pathological TNM ----------------------------------------------------------------
+    src where (pt.exists() or pn.exists() or pm.exists()) -> bundle.entry as e, e.resource = create('Observation') as obs then {
+      src then PathologicalStage(src, pid, cid, dx, obs) "ptnm";
+      src -> append('Observation/', cid, '-ptnm') as url then Entry(url, e) "entry";
+    } "ptnmEntry";
+
+    // --- Surgery of the primary tumour --------------------------------------------------
+    src.org_chir as oc where oc = '1' -> bundle.entry as e, e.resource = create('Procedure') as proc then {
+      src then PrimarySurgery(src, pid, cid, proc) "surgery";
+      src -> append('Procedure/', cid, '-surgery') as url then Entry(url, e) "entry";
+    } "surgeryEntry";
+
+    // --- Axillary / sentinel / MARI / reconstruction: extra surgical Procedures ------------
+    src.okd as v where v = '1' -> bundle.entry as e, e.resource = create('Procedure') as proc then {
+      src -> append('okd') as suffix, append('234262008') as sct, append('Excision of axillary lymph node') as display
+          then ExtraSurgery(src, pid, cid, suffix, sct, display, proc) "okd";
+      src -> append('Procedure/', cid, '-okd') as url then Entry(url, e) "entry";
+    } "okdEntry";
+    src.swk as v where v = '1' -> bundle.entry as e, e.resource = create('Procedure') as proc then {
+      src -> append('swk') as suffix, append('396487001') as sct, append('Sentinel lymph node biopsy') as display
+          then ExtraSurgery(src, pid, cid, suffix, sct, display, proc) "swk";
+      src -> append('Procedure/', cid, '-swk') as url then Entry(url, e) "entry";
+    } "swkEntry";
+    src.mari as v where v = '1' -> bundle.entry as e, e.resource = create('Procedure') as proc then {
+      // No SNOMED CT concept for MARI (marking the axilla with radioactive iodine seeds): text only.
+      src -> append('MARI procedure (marking axillary lymph node with radioactive iodine seed)') as text
+          then ExtraSurgeryText(src, pid, cid, text, proc) "mari";
+      src -> append('Procedure/', cid, '-mari') as url then Entry(url, e) "entry";
+    } "mariEntry";
+    src.dir_reconstr as v where v = '1' -> bundle.entry as e, e.resource = create('Procedure') as proc then {
+      src -> append('reconstr') as suffix, append('33496007') as sct, append('Reconstruction of breast') as display
+          then ExtraSurgery(src, pid, cid, suffix, sct, display, proc) "reconstr";
+      src -> append('Procedure/', cid, '-reconstr') as url then Entry(url, e) "entry";
+    } "reconstrEntry";
+
+    // --- Systemic treatment: one Procedure per course and setting ------------------------
+    //     codes 1 = pre-op only, 2 = post-op only, 3 = pre- AND post-op (two Procedures), 4 = without surgery
+    src.chemo as v where (v = '1' or v = '3') -> append('chemo') as kind, append('pre') as setting
+        then SystemicEntry(src, pid, cid, kind, setting, bundle) "chemoPre";
+    src.chemo as v where (v = '2' or v = '3') -> append('chemo') as kind, append('post') as setting
+        then SystemicEntry(src, pid, cid, kind, setting, bundle) "chemoPost";
+    src.chemo as v where v = '4' -> append('chemo') as kind, append('nosurg') as setting
+        then SystemicEntry(src, pid, cid, kind, setting, bundle) "chemoNoSurg";
+    src.horm as v where (v = '1' or v = '3') -> append('horm') as kind, append('pre') as setting
+        then SystemicEntry(src, pid, cid, kind, setting, bundle) "hormPre";
+    src.horm as v where (v = '2' or v = '3') -> append('horm') as kind, append('post') as setting
+        then SystemicEntry(src, pid, cid, kind, setting, bundle) "hormPost";
+    src.horm as v where v = '4' -> append('horm') as kind, append('nosurg') as setting
+        then SystemicEntry(src, pid, cid, kind, setting, bundle) "hormNoSurg";
+    src.target as v where (v = '1' or v = '3') -> append('target') as kind, append('pre') as setting
+        then SystemicEntry(src, pid, cid, kind, setting, bundle) "targetPre";
+    src.target as v where (v = '2' or v = '3') -> append('target') as kind, append('post') as setting
+        then SystemicEntry(src, pid, cid, kind, setting, bundle) "targetPost";
+    src.target as v where v = '4' -> append('target') as kind, append('nosurg') as setting
+        then SystemicEntry(src, pid, cid, kind, setting, bundle) "targetNoSurg";
+
+    // --- Radiotherapy to the primary -----------------------------------------------------
+    src.rt as v where (v = '1' or v = '3') -> append('pre') as setting
+        then RadiotherapyEntry(src, pid, cid, setting, bundle) "rtPre";
+    src.rt as v where (v = '2' or v = '3') -> append('post') as setting
+        then RadiotherapyEntry(src, pid, cid, setting, bundle) "rtPost";
+    src.rt as v where v = '4' -> append('nosurg') as setting
+        then RadiotherapyEntry(src, pid, cid, setting, bundle) "rtNoSurg";
+
+    // --- Treatment of metastases (site unknown in the synthetic file) ---------------------
+    src.meta_rt as v where v = '1' -> bundle.entry as e, e.resource = create('Procedure') as proc then {
+      src then MetastasisRadiotherapy(src, pid, cid, proc) "metaRt";
+      src -> append('Procedure/', cid, '-meta-rt') as url then Entry(url, e) "entry";
+    } "metaRtEntry";
+    src.meta_chir as v where v = '1' -> bundle.entry as e, e.resource = create('Procedure') as proc then {
+      src then MetastasisSurgery(src, pid, cid, proc) "metaChir";
+      src -> append('Procedure/', cid, '-meta-chir') as url then Entry(url, e) "entry";
+    } "metaChirEntry";
+
+    // --- Follow-up / vital status --------------------------------------------------------
+    src -> bundle.entry as e, e.resource = create('Observation') as obs then {
+      src then FollowUp(src, pid, cid, dx, obs) "followUp";
+      src -> append('Observation/', cid, '-followup') as url then Entry(url, e) "entry";
+    } "followUpEntry";
+
+    // --- Items outside the ECCDM (optional, base FHIR Observations) ----------------------
+    src then OutsideEccdm(src, pid, cid, dx, bundle) "outsideEccdm";
+  } "episodeId";
+  } "patientId";
+}
+
+// ----------------------------------------------------------------------------------------------
+// Helpers
+// ----------------------------------------------------------------------------------------------
+group Entry(source url : string, target e : BackboneElement) {
+  url -> e.fullUrl = append('https://fhir.example.org/', url) "fullUrl";   // set your server base
+  url -> e.request as r then {
+    url -> r.method = 'PUT', r.url = url "req";
+  } "request";
+}
+
+group DataAbsentUnknown(source src, target tgt : Element) {
+  src -> tgt.extension as ext then {
+    src -> ext.url = 'http://hl7.org/fhir/StructureDefinition/data-absent-reason',
+           ext.value = create('code') as c, c.value = 'unknown' "dar";
+  } "darExt";
+}
+
+group RefPatient(source pid : string, target r : Reference) {
+  pid -> r.reference = append('Patient/', pid) "ref";
+}
+
+group RefCondition(source cid : string, target r : Reference) {
+  cid -> r.reference = append('Condition/', cid) "ref";
+}
+
+group Profile(source url : string, target res : Resource) {
+  url -> res.meta as m, m.profile = url "profile";
+}
+
+// ICD-O-3 topography with dot: C504 -> C50.4. The first coding is what the ECCDM requires.
+group PrimarySiteCode(source src : NkrRow, target cc : CodeableConcept) {
+  src.topo_sublok as t -> cc.coding as c then {
+    t -> c.system = 'http://terminology.hl7.org/CodeSystem/icd-o-3',
+         c.code = evaluate(t, $this.substring(0, 3) + '.' + $this.substring(3)) "code";
+  } "coding";
+}
+
+// ----------------------------------------------------------------------------------------------
+// Patient (PatientEuCcm)
+// ----------------------------------------------------------------------------------------------
+group Patient(source src : NkrRow, source pid : string, source dx : date, target pat : Patient) {
+  src -> pat.id = pid "id";
+  src -> append('http://hl7.eu/fhir/cancer-common/StructureDefinition/patient-eu-ccm') as url then Profile(url, pat) "profile";
+  src.key_nkr as k -> pat.identifier as i, i.system = 'https://iknl.nl/fhir/NamingSystem/nkr-patient-key', i.value = k "identifier";
+
+  // Sex. NKR gesl is the registered sex; ECCDM asks for sex assigned at birth -> see open question.
+  src.gesl as g -> pat.gender = translate(g, 'https://iknl.nl/fhir/ConceptMap/nkr-gesl-to-administrative-gender', 'code') "gender";
+  src.gesl as g -> pat.extension as ext then {
+    g -> ext.url = 'http://hl7.org/fhir/StructureDefinition/individual-recordedSexOrGender' "url";
+    g -> ext.extension as v, v.url = 'value',
+         v.value = translate(g, 'https://iknl.nl/fhir/ConceptMap/nkr-gesl-to-administrative-gender', 'CodeableConcept') "value";
+    g -> ext.extension as t, t.url = 'type', t.value = cc('http://loinc.org', '76689-9', 'Sex assigned at birth') "type";
+  } "recordedSex";
+
+  // Birth year only, approximate (+/- 1 year): incidence year - age at incidence.
+  src -> pat.birthDate = evaluate(src, (incjr - leeft).toString()) "birthYear";
+
+  // Deceased: date = dx + vit_stat_int days
+  src.vit_stat as vs where vs = '1'
+      -> pat.deceased = create('dateTime') as d,
+         d.value = evaluate(src, (%dx + (vit_stat_int.toString() + ' days').toQuantity()).toString()) "deceased";
+}
+
+// ----------------------------------------------------------------------------------------------
+// BodyStructure (bodyStructure-eu-core from hl7.fhir.eu.base, a dependency of the ECCDM): primary
+// site + laterality. That profile forbids location and locationQualifier and puts both in the
+// R5 includedStructure extension.
+// ----------------------------------------------------------------------------------------------
+group BodySite(source src : NkrRow, source pid : string, source cid : string, target bs : BodyStructure) {
+  src -> bs.id = append(cid, '-site') "id";
+  src -> append('http://hl7.eu/fhir/base/StructureDefinition/bodyStructure-eu-core') as url then Profile(url, bs) "profile";
+  src -> bs.patient as r then RefPatient(pid, r) "patient";
+  src -> bs.extension as inc then {
+    src -> inc.url = 'http://hl7.org/fhir/5.0/StructureDefinition/extension-BodyStructure.includedStructure' "url";
+    src -> inc.extension as st, st.url = 'structure', st.value = create('CodeableConcept') as v then PrimarySiteCode(src, v) "structure";
+    src.later as l where (l = '1' or l = '2' or l = '4')
+        -> inc.extension as lat, lat.url = 'laterality',
+           lat.value = translate(l, 'https://iknl.nl/fhir/ConceptMap/nkr-later-to-snomed', 'CodeableConcept') "laterality";
+  } "includedStructure";
+}
+
+// ----------------------------------------------------------------------------------------------
+// Condition (CancerConditionAtDiagnosisEuCcm)
+// ----------------------------------------------------------------------------------------------
+group Condition(source src : NkrRow, source pid : string, source cid : string, source dx : date, target cond : Condition) {
+  src -> cond.id = cid "id";
+  src -> append('http://hl7.eu/fhir/cancer-common/StructureDefinition/cancer-condition-at-diagnosis-eu-ccm') as url then Profile(url, cond) "profile";
+  src.key_eid as k -> cond.identifier as i, i.system = 'https://iknl.nl/fhir/NamingSystem/nkr-episode-key', i.value = k "identifier";
+  src -> cond.subject as r then RefPatient(pid, r) "subject";
+  src -> cond.verificationStatus = cc('http://terminology.hl7.org/CodeSystem/condition-ver-status', 'confirmed') "verification";
+
+  // code: not constrained by the ECCDM. SNOMED disorder from behaviour + NKR tumour type as 2nd coding.
+  src -> cond.code as code then {
+    src.gedrag as g -> code.coding = translate(g, 'https://iknl.nl/fhir/ConceptMap/nkr-gedrag-to-snomed-condition', 'Coding') "sct";
+    src.tumsoort as ts -> code.coding as c, c.system = 'https://iknl.nl/fhir/CodeSystem/nkr-tumsoort', c.code = ts "nkr";
+  } "code";
+
+  // bodySite 1..1: ICD-O-3 topography; laterality via core bodySite extension -> BodyStructure
+  src -> cond.bodySite as bs then {
+    src then PrimarySiteCode(src, bs) "icdo3";
+    src -> bs.extension as ext, ext.url = 'http://hl7.org/fhir/StructureDefinition/bodySite',
+           ext.value = create('Reference') as r, r.reference = append('BodyStructure/', cid, '-site') "lat";
+  } "bodySite";
+
+  // Diagnosis date (1..1). Which sub-date depends on the basis of diagnosis.
+  src -> cond.extension as dd then {
+    src -> dd.url = 'http://hl7.eu/fhir/cancer-common/StructureDefinition/diagnosis-date' "url";
+    src.diag_basis as b where (b = '3' or b = '6' or b = '7')
+        -> dd.extension as s, s.url = 'BiopsyDate', s.value = create('dateTime') as d, d.value = evaluate(src, %dx.toString()) "biopsy";
+    src.diag_basis as b where (b = '4' or b = '5' or b = '8')
+        -> dd.extension as s, s.url = 'LabReportDate', s.value = create('dateTime') as d, d.value = evaluate(src, %dx.toString()) "lab";
+    src.diag_basis as b where (b = '0' or b = '1' or b = '2' or b = '9')
+        -> dd.extension as s, s.url = 'VisitDate', s.value = create('dateTime') as d, d.value = evaluate(src, %dx.toString()) "visit";
+  } "diagnosisDate";
+
+  // Basis of diagnosis has no ECCDM element: keep it in Condition.evidence with the NKR code.
+  src.diag_basis as b -> cond.evidence as ev, ev.code = cc('https://iknl.nl/fhir/CodeSystem/nkr-diag-basis', b) "basis";
+
+  // Grade: ECCDM puts grade in Condition.stage (type = grading system, summary = grade). 9 = unknown -> omit.
+  src.diffgrad as g where (g = '1' or g = '2' or g = '3') -> cond.stage as st then {
+    g -> st.type = cc('http://snomed.info/sct', '895467003', 'Histologic grade of primary malignant neoplasm of breast by Nottingham technique') "type";
+    g -> st.summary = translate(g, 'https://iknl.nl/fhir/ConceptMap/nkr-diffgrad-to-snomed', 'CodeableConcept') "summary";
+  } "grade";
+
+  // Link to histology Observation
+  src -> cond.extension as hb, hb.url = 'http://hl7.eu/fhir/cancer-common/StructureDefinition/cancer-histology-behaviour-reference',
+         hb.value = create('Reference') as r, r.reference = append('Observation/', cid, '-histology') "histologyRef";
+}
+
+// ----------------------------------------------------------------------------------------------
+// Observation: histology + behaviour (ObservationHitsologyBehaviourEuCcm - sic)
+// ----------------------------------------------------------------------------------------------
+group Histology(source src : NkrRow, source pid : string, source cid : string, source dx : date, target obs : Observation) {
+  src -> obs.id = append(cid, '-histology') "id";
+  src -> append('http://hl7.eu/fhir/cancer-common/StructureDefinition/observation-histology-behaviour-eu-ccm') as url then Profile(url, obs) "profile";
+  src -> obs.status = 'final' "status";
+  src -> obs.code = cc('http://snomed.info/sct', '395531003', 'Neoplasm observable (observable entity)') "code";
+  src -> obs.subject as r then RefPatient(pid, r) "subject";
+  src -> obs.focus as r then RefCondition(cid, r) "focus";
+  src -> obs.effective = create('dateTime') as d, d.value = evaluate(src, %dx.toString()) "effective";
+  src.morf as m -> obs.value = create('CodeableConcept') as v, v.coding as c,
+         c.system = 'http://terminology.hl7.org/CodeSystem/icd-o-3' then {
+    src.gedrag as g -> c.code = append(m, '/', g) "behaviour";
+  } "morphology";
+}
+
+// ----------------------------------------------------------------------------------------------
+// Observation: cTNM / pTNM (ObservationCancerStage)
+//   code / component codes: LOINC TNM codes as used by mCODE (the IG example uses deprecated PhenX codes)
+//   values: UICC notation in a placeholder code system; edition = TNM7 for 2010-2016, TNM8 from 2017
+// ----------------------------------------------------------------------------------------------
+group StageCommon(source src : NkrRow, source pid : string, source cid : string, source dx : date, target obs : Observation) {
+  src -> append('http://hl7.eu/fhir/cancer-common/StructureDefinition/observation-cancer-stage-eu-ccm') as url then Profile(url, obs) "profile";
+  src -> obs.status = 'final' "status";
+  src -> obs.subject as r then RefPatient(pid, r) "subject";
+  src -> obs.focus as r then RefCondition(cid, r) "focus";
+  src -> obs.effective = create('dateTime') as d, d.value = evaluate(src, %dx.toString()) "effective";
+  src where incjr < 2017 -> obs.method = cc('https://iknl.nl/fhir/CodeSystem/tnm-edition', 'UICC-TNM7', 'UICC TNM 7th edition') "tnm7";
+  src where incjr >= 2017 -> obs.method = cc('https://iknl.nl/fhir/CodeSystem/tnm-edition', 'UICC-TNM8', 'UICC TNM 8th edition') "tnm8";
+}
+
+group StageComponent(source v : code, source loinc : string, source display : string, source mapUrl : string, target obs : Observation) {
+  v -> obs.component as comp then {
+    v -> comp.code = cc('http://loinc.org', loinc, display) "code";
+    v -> comp.value = translate(v, mapUrl, 'CodeableConcept') "value";
+  } "component";
+}
+
+group ClinicalStage(source src : NkrRow, source pid : string, source cid : string, source dx : date, target obs : Observation) {
+  src -> obs.id = append(cid, '-ctnm') "id";
+  src then StageCommon(src, pid, cid, dx, obs) "common";
+  src -> obs.code = cc('http://loinc.org', '21908-9', 'Stage group.clinical Cancer') "code";
+  src -> obs.extension as ext, ext.url = 'http://hl7.eu/fhir/cancer-common/StructureDefinition/clinical-or-pathological',
+         ext.value = cc('http://snomed.info/sct', '260998006', 'Clinical staging (qualifier value)') "clinOrPath";
+  // stage group: skip M (= TNM not recorded), X and NVT
+  src.cstadium as s where (s != 'M' and s != 'X' and s != 'NVT')
+      -> obs.value = translate(s, 'https://iknl.nl/fhir/ConceptMap/nkr-tnm-stage-to-uicc', 'CodeableConcept') "stageGroup";
+  src.ct as v -> append('21905-5') as loinc, append('Primary tumor.clinical [Class] Cancer') as display, append('https://iknl.nl/fhir/ConceptMap/nkr-tnm-t-to-uicc') as mapUrl
+      then StageComponent(v, loinc, display, mapUrl, obs) "T";
+  src.cn as v -> append('21906-3') as loinc, append('Regional lymph nodes.clinical [Class] Cancer') as display, append('https://iknl.nl/fhir/ConceptMap/nkr-tnm-n-to-uicc') as mapUrl
+      then StageComponent(v, loinc, display, mapUrl, obs) "N";
+  src.cm as v -> append('21907-1') as loinc, append('Distant metastases.clinical [Class] Cancer') as display, append('https://iknl.nl/fhir/ConceptMap/nkr-tnm-m-to-uicc') as mapUrl
+      then StageComponent(v, loinc, display, mapUrl, obs) "M";
+}
+
+group PathologicalStage(source src : NkrRow, source pid : string, source cid : string, source dx : date, target obs : Observation) {
+  src -> obs.id = append(cid, '-ptnm') "id";
+  src then StageCommon(src, pid, cid, dx, obs) "common";
+  src -> obs.code = cc('http://loinc.org', '21902-2', 'Stage group.pathology Cancer') "code";
+  src -> obs.extension as ext, ext.url = 'http://hl7.eu/fhir/cancer-common/StructureDefinition/clinical-or-pathological',
+         ext.value = cc('http://snomed.info/sct', '261023001', 'Pathological staging (qualifier value)') "clinOrPath";
+  src.org_chir as oc where oc = '1'
+      -> obs.extension as ext, ext.url = 'http://hl7.eu/fhir/cancer-common/StructureDefinition/cancer-stage-evidence-reference-surgery',
+         ext.value = create('Reference') as r, r.reference = append('Procedure/', cid, '-surgery') "evidenceSurgery";
+  src.pstadium as s where (s != 'M' and s != 'X' and s != 'NVT')
+      -> obs.value = translate(s, 'https://iknl.nl/fhir/ConceptMap/nkr-tnm-stage-to-uicc', 'CodeableConcept') "stageGroup";
+  src.pt as v -> append('21899-0') as loinc, append('Primary tumor.pathology Cancer') as display, append('https://iknl.nl/fhir/ConceptMap/nkr-tnm-t-to-uicc') as mapUrl
+      then StageComponent(v, loinc, display, mapUrl, obs) "T";
+  src.pn as v -> append('21900-6') as loinc, append('Regional lymph nodes.pathology [Class] Cancer') as display, append('https://iknl.nl/fhir/ConceptMap/nkr-tnm-n-to-uicc') as mapUrl
+      then StageComponent(v, loinc, display, mapUrl, obs) "N";
+  src.pm as v -> append('21901-4') as loinc, append('Distant metastases.pathology Cancer') as display, append('https://iknl.nl/fhir/ConceptMap/nkr-tnm-m-to-uicc') as mapUrl
+      then StageComponent(v, loinc, display, mapUrl, obs) "M";
+}
+
+// ----------------------------------------------------------------------------------------------
+// Procedures: surgery (ProcedureSurgeryEuCcm)
+// ----------------------------------------------------------------------------------------------
+// Intent heuristic (OPEN QUESTION): cM1 -> unknown (data-absent-reason); otherwise curative.
+group SurgeryIntent(source src : NkrRow, target proc : Procedure) {
+  src -> proc.extension as ext then {
+    src -> ext.url = 'http://hl7.eu/fhir/cancer-common/StructureDefinition/surgery-intent' "url";
+    src where (cm.exists().not() or cm != '1')
+        -> ext.value = cc('http://snomed.info/sct', '373808002', 'Curative - procedure intent (qualifier value)') "curative";
+    src where cm = '1' -> ext.value = create('CodeableConcept') as v then DataAbsentUnknown(src, v) "unknown";
+  } "intent";
+}
+
+group SurgeryCommon(source src : NkrRow, source pid : string, source cid : string, target proc : Procedure) {
+  src -> append('http://hl7.eu/fhir/cancer-common/StructureDefinition/procedure-surgery-eu-ccm') as url then Profile(url, proc) "profile";
+  src -> proc.status = 'completed' "status";
+  src -> proc.subject as r then RefPatient(pid, r) "subject";
+  src -> proc.reasonReference as r then RefCondition(cid, r) "reason";
+  // performedDateTime 1..1 but NKR synthetic has no treatment dates
+  src -> proc.performed = create('dateTime') as d then DataAbsentUnknown(src, d) "performed";
+  src then SurgeryIntent(src, proc) "intent";
+  src -> proc.bodySite as bs then {
+    src then PrimarySiteCode(src, bs) "icdo3";
+    src -> bs.extension as ext, ext.url = 'http://hl7.org/fhir/StructureDefinition/bodySite',
+           ext.value = create('Reference') as r, r.reference = append('BodyStructure/', cid, '-site') "lat";
+  } "bodySite";
+}
+
+group PrimarySurgery(source src : NkrRow, source pid : string, source cid : string, target proc : Procedure) {
+  src -> proc.id = append(cid, '-surgery') "id";
+  src then SurgeryCommon(src, pid, cid, proc) "common";
+  src -> proc.code as code then {
+    src.uitgebr_chir_code as k where (k.startsWith('13') or k.startsWith('14'))
+        -> code.coding = translate(k, 'https://iknl.nl/fhir/ConceptMap/nkr-surgery-to-snomed', 'Coding') "sct";
+    src.uitgebr_chir_code as k -> code.coding as c, c.system = 'https://iknl.nl/fhir/CodeSystem/nkr-verrichting', c.code = k "nkr";
+    src -> code.text = 'Surgery of primary breast tumour' "text";
+  } "code";
+}
+
+group ExtraSurgery(source src : NkrRow, source pid : string, source cid : string, source suffix : string, source sct : string, source display : string, target proc : Procedure) {
+  src -> proc.id = append(cid, '-', suffix) "id";
+  src then SurgeryCommon(src, pid, cid, proc) "common";
+  src -> proc.code = cc('http://snomed.info/sct', sct, display) "code";
+}
+
+group ExtraSurgeryText(source src : NkrRow, source pid : string, source cid : string, source text : string, target proc : Procedure) {
+  src -> proc.id = append(cid, '-mari') "id";
+  src then SurgeryCommon(src, pid, cid, proc) "common";
+  src -> proc.code as code, code.text = text "code";
+}
+
+group MetastasisSurgery(source src : NkrRow, source pid : string, source cid : string, target proc : Procedure) {
+  src -> proc.id = append(cid, '-meta-chir') "id";
+  src -> append('http://hl7.eu/fhir/cancer-common/StructureDefinition/procedure-surgery-eu-ccm') as url then Profile(url, proc) "profile";
+  src -> proc.status = 'completed' "status";
+  src -> proc.subject as r then RefPatient(pid, r) "subject";
+  src -> proc.reasonReference as r then RefCondition(cid, r) "reason";
+  src -> proc.performed = create('dateTime') as d then DataAbsentUnknown(src, d) "performed";
+  src -> proc.code as code, code.text = 'Surgery of distant metastasis' "code";
+  src -> proc.extension as ext, ext.url = 'http://hl7.eu/fhir/cancer-common/StructureDefinition/surgery-intent',
+         ext.value = create('CodeableConcept') as v then DataAbsentUnknown(src, v) "intent";
+  // bodySite 1..* : metastatic site not in the synthetic file (meta_chir_code exists in real NKR)
+  src -> proc.bodySite as bs then DataAbsentUnknown(src, bs) "bodySite";
+}
+
+// ----------------------------------------------------------------------------------------------
+// Systemic treatment (ProcedureSystemicTreatmentEuCcm)
+// ----------------------------------------------------------------------------------------------
+group SystemicEntry(source src : NkrRow, source pid : string, source cid : string, source kind : string, source setting : string, target bundle : Bundle) {
+  src -> bundle.entry as e, e.resource = create('Procedure') as proc then {
+    src then Systemic(src, pid, cid, kind, setting, proc) "proc";
+    src -> append('Procedure/', cid, '-', kind, '-', setting) as url then Entry(url, e) "entry";
+  } "systemicEntry";
+}
+
+group TreatmentSetting(source src, source setting : string, target proc : Procedure) {
+  // 'nosurg' (NKR code 4, "yes, without surgery") has no ECCDM equivalent -> setting omitted (0..1)
+  setting where $this = 'pre' -> proc.extension as ext, ext.url = 'http://hl7.eu/fhir/cancer-common/StructureDefinition/cancer-treatment-setting',
+         ext.value = cc('http://snomed.info/sct', '262068006', 'Preoperative (qualifier value)') "pre";
+  setting where $this = 'post' -> proc.extension as ext, ext.url = 'http://hl7.eu/fhir/cancer-common/StructureDefinition/cancer-treatment-setting',
+         ext.value = cc('http://snomed.info/sct', '262061000', 'Postoperative period (qualifier value)') "post";
+}
+
+group TreatmentIntent(source src : NkrRow, target proc : Procedure) {
+  // Same heuristic as surgery: cM1 -> unknown, otherwise curative (OPEN QUESTION)
+  src -> proc.extension as ext then {
+    src -> ext.url = 'http://hl7.eu/fhir/cancer-common/StructureDefinition/cancer-treatment-intent' "url";
+    src where (cm.exists().not() or cm != '1')
+        -> ext.value = cc('http://snomed.info/sct', '373808002', 'Curative - procedure intent (qualifier value)') "curative";
+    src where cm = '1' -> ext.value = create('CodeableConcept') as v then DataAbsentUnknown(src, v) "unknown";
+  } "intent";
+}
+
+group Systemic(source src : NkrRow, source pid : string, source cid : string, source kind : string, source setting : string, target proc : Procedure) {
+  src -> proc.id = append(cid, '-', kind, '-', setting) "id";
+  src -> append('http://hl7.eu/fhir/cancer-common/StructureDefinition/procedure-systemic-treatment-eu-ccm') as url then Profile(url, proc) "profile";
+  src -> proc.status = 'completed' "status";
+  kind where $this = 'chemo' -> proc.code = cc('http://snomed.info/sct', '367336001', 'Chemotherapy (procedure)') "chemo";
+  kind where $this = 'horm'  -> proc.code = cc('http://snomed.info/sct', '169413002', 'Hormone therapy (procedure)') "horm";
+  // Targeted therapy: not in SystemicTreatmentTypeVS yet (binding is extensible) -> NKR local code + text
+  kind where $this = 'target' -> proc.code as code, code.coding as c, c.system = 'https://iknl.nl/fhir/CodeSystem/nkr-systemic-type',
+         c.code = 'target', code.text = 'Targeted therapy (incl. immunotherapy)' "target";
+  src -> proc.subject as r then RefPatient(pid, r) "subject";
+  src -> proc.reasonReference as r then RefCondition(cid, r) "reason";
+  src then TreatmentIntent(src, proc) "intent";
+  src then TreatmentSetting(src, setting, proc) "setting";
+  src -> proc.performed = create('Period') as p, p.start = create('dateTime') as d then DataAbsentUnknown(src, d) "performed";
+}
+
+// ----------------------------------------------------------------------------------------------
+// Radiotherapy (ProcedureRadiotherapyEuCcm)
+// ----------------------------------------------------------------------------------------------
+group RadiotherapyEntry(source src : NkrRow, source pid : string, source cid : string, source setting : string, target bundle : Bundle) {
+  src -> bundle.entry as e, e.resource = create('Procedure') as proc then {
+    src then Radiotherapy(src, pid, cid, setting, proc) "proc";
+    src -> append('Procedure/', cid, '-rt-', setting) as url then Entry(url, e) "entry";
+  } "rtEntry";
+}
+
+group RadiotherapyCommon(source src : NkrRow, source pid : string, source cid : string, target proc : Procedure) {
+  src -> append('http://hl7.eu/fhir/cancer-common/StructureDefinition/procedure-radiotherapy-eu-ccm') as url then Profile(url, proc) "profile";
+  src -> proc.status = 'completed' "status";
+  src -> proc.code = cc('http://snomed.info/sct', '1287742003', 'Radiotherapy (procedure)') "code";
+  src -> proc.subject as r then RefPatient(pid, r) "subject";
+  src -> proc.reasonReference as r then RefCondition(cid, r) "reason";
+  src -> proc.performed = create('Period') as p, p.start = create('dateTime') as d then DataAbsentUnknown(src, d) "performed";
+}
+
+group Radiotherapy(source src : NkrRow, source pid : string, source cid : string, source setting : string, target proc : Procedure) {
+  src -> proc.id = append(cid, '-rt-', setting) "id";
+  src then RadiotherapyCommon(src, pid, cid, proc) "common";
+  src then TreatmentIntent(src, proc) "intent";
+  src then TreatmentSetting(src, setting, proc) "setting";
+  src -> proc.bodySite as bs then {
+    src then PrimarySiteCode(src, bs) "icdo3";
+    src -> bs.extension as ext, ext.url = 'http://hl7.org/fhir/StructureDefinition/bodySite',
+           ext.value = create('Reference') as r, r.reference = append('BodyStructure/', cid, '-site') "lat";
+  } "bodySite";
+}
+
+group MetastasisRadiotherapy(source src : NkrRow, source pid : string, source cid : string, target proc : Procedure) {
+  src -> proc.id = append(cid, '-meta-rt') "id";
+  src then RadiotherapyCommon(src, pid, cid, proc) "common";
+  src -> proc.extension as ext, ext.url = 'http://hl7.eu/fhir/cancer-common/StructureDefinition/cancer-treatment-intent',
+         ext.value = cc('http://snomed.info/sct', '363676003', 'Palliative - procedure intent (qualifier value)') "intent";
+  src -> proc.bodySite as bs then DataAbsentUnknown(src, bs) "bodySite";
+}
+
+// ----------------------------------------------------------------------------------------------
+// Follow-up (ObservationFollowUpEuCcm)
+// ----------------------------------------------------------------------------------------------
+group FollowUp(source src : NkrRow, source pid : string, source cid : string, source dx : date, target obs : Observation) {
+  src -> obs.id = append(cid, '-followup') "id";
+  src -> append('http://hl7.eu/fhir/cancer-common/StructureDefinition/observation-follow-up-eu-ccm') as url then Profile(url, obs) "profile";
+  src -> obs.status = 'final' "status";
+  src -> obs.code = cc('http://snomed.info/sct', '413744002', 'Cancer screening follow up (finding)') "code";
+  src -> obs.subject as r then RefPatient(pid, r) "subject";
+  src -> obs.focus as r then RefCondition(cid, r) "focus";
+  src -> obs.effective = create('dateTime') as d,
+         d.value = evaluate(src, (%dx + (vit_stat_int.toString() + ' days').toQuantity()).toString()) "effective";
+  src.vit_stat as vs -> obs.extension as ext, ext.url = 'http://hl7.eu/fhir/cancer-common/StructureDefinition/vital-status',
+         ext.value = translate(vs, 'https://iknl.nl/fhir/ConceptMap/nkr-vitstat-to-snomed', 'CodeableConcept') "vitalStatus";
+
+  // Alive -> EvidenceOfDisease required by invariant, but NKR does not record it
+  src.vit_stat as vs where vs = '0' -> obs.extension as ext, ext.url = 'http://hl7.eu/fhir/cancer-common/StructureDefinition/evidence-of-disease',
+         ext.value = create('boolean') as b then DataAbsentUnknown(src, b) "evidenceOfDisease";
+
+  // Dead -> DeathInfo (cause 1..1 unknown in this file; date computed)
+  src.vit_stat as vs where vs = '1' -> obs.extension as di then {
+    src -> di.url = 'http://hl7.eu/fhir/cancer-common/StructureDefinition/death-info' "url";
+    src -> di.extension as c, c.url = 'cause', c.value = create('CodeableConcept') as v then DataAbsentUnknown(src, v) "cause";
+    src -> di.extension as d, d.url = 'date', d.value = create('dateTime') as dt,
+           dt.value = evaluate(src, (%dx + (vit_stat_int.toString() + ' days').toQuantity()).toString()) "date";
+  } "deathInfo";
+}
+
+// ----------------------------------------------------------------------------------------------
+// OPTIONAL: NKR items with no ECCDM home. Base FHIR Observations with LOINC codes (as used in mCODE).
+// Drop this group if the ECCDM bundle must contain ECCDM profiles only.
+// ----------------------------------------------------------------------------------------------
+group OutsideEccdm(source src : NkrRow, source pid : string, source cid : string, source dx : date, target bundle : Bundle) {
+  src.er_stat as v where (v = '0' or v = '1') -> append('er') as suffix, append('16112-5') as loinc, append('Estrogen receptor [Interpretation] in Tissue') as display, append('https://iknl.nl/fhir/ConceptMap/nkr-receptor-to-snomed') as mapUrl
+      then Biomarker(src, pid, cid, dx, v, suffix, loinc, display, mapUrl, bundle) "er";
+  src.pr_stat as v where (v = '0' or v = '1') -> append('pr') as suffix, append('16113-3') as loinc, append('Progesterone receptor [Interpretation] in Tissue') as display, append('https://iknl.nl/fhir/ConceptMap/nkr-receptor-to-snomed') as mapUrl
+      then Biomarker(src, pid, cid, dx, v, suffix, loinc, display, mapUrl, bundle) "pr";
+  src.her2_stat as v where (v = '0' or v = '1' or v = '2' or v = '3') -> append('her2') as suffix, append('48676-1') as loinc, append('HER2 Ag [Interpretation] in Tissue') as display, append('https://iknl.nl/fhir/ConceptMap/nkr-her2-to-snomed') as mapUrl
+      then Biomarker(src, pid, cid, dx, v, suffix, loinc, display, mapUrl, bundle) "her2";
+  src.tum_afm as v where v > 0 -> append('size') as suffix, append('21889-1') as loinc, append('Size Tumor') as display, append('mm') as unit
+      then Quantity(src, pid, cid, dx, v, suffix, loinc, display, unit, bundle) "size";
+  src.ond_lymf as v where v < 98 -> append('ln-examined') as suffix, append('21894-1') as loinc, append('Regional lymph nodes examined [#] Specimen') as display, append('{#}') as unit
+      then Quantity(src, pid, cid, dx, v, suffix, loinc, display, unit, bundle) "lnExamined";
+  src.pos_lymf as v where v < 98 -> append('ln-positive') as suffix, append('21893-3') as loinc, append('Regional lymph nodes positive [#] Specimen') as display, append('{#}') as unit
+      then Quantity(src, pid, cid, dx, v, suffix, loinc, display, unit, bundle) "lnPositive";
+}
+
+group Biomarker(source src : NkrRow, source pid : string, source cid : string, source dx : date, source v : code, source suffix : string,
+                source loinc : string, source display : string, source mapUrl : string, target bundle : Bundle) {
+  src -> bundle.entry as e, e.resource = create('Observation') as obs then {
+    src -> obs.id = append(cid, '-', suffix) "id";
+    src -> obs.status = 'final' "status";
+    src -> obs.category = cc('http://terminology.hl7.org/CodeSystem/observation-category', 'laboratory') "cat";
+    src -> obs.code = cc('http://loinc.org', loinc, display) "code";
+    src -> obs.subject as r then RefPatient(pid, r) "subject";
+    src -> obs.focus as r then RefCondition(cid, r) "focus";
+    src -> obs.effective = create('dateTime') as d, d.value = evaluate(src, %dx.toString()) "effective";
+    v -> obs.value = translate(v, mapUrl, 'CodeableConcept') "value";
+    src -> append('Observation/', cid, '-', suffix) as url then Entry(url, e) "entry";
+  } "obs";
+}
+
+group Quantity(source src : NkrRow, source pid : string, source cid : string, source dx : date, source v : integer, source suffix : string,
+               source loinc : string, source display : string, source unit : string, target bundle : Bundle) {
+  src -> bundle.entry as e, e.resource = create('Observation') as obs then {
+    src -> obs.id = append(cid, '-', suffix) "id";
+    src -> obs.status = 'final' "status";
+    src -> obs.code = cc('http://loinc.org', loinc, display) "code";
+    src -> obs.subject as r then RefPatient(pid, r) "subject";
+    src -> obs.focus as r then RefCondition(cid, r) "focus";
+    src -> obs.effective = create('dateTime') as d, d.value = evaluate(src, %dx.toString()) "effective";
+    v -> obs.value = create('Quantity') as q, q.value = v, q.system = 'http://unitsofmeasure.org', q.code = unit, q.unit = unit "value";
+    src -> append('Observation/', cid, '-', suffix) as url then Entry(url, e) "entry";
+  } "obs";
+}
