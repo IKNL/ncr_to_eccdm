@@ -125,15 +125,30 @@ It writes two files to `data-output/validation`, replacing those of an earlier r
 - `summary.txt`, also shown on screen: each kind of error and warning, how often it occurs, in how many Bundles, and one Bundle to look at.
 - `errors.csv`: one line per error, with the Bundle, the resource and the path.
 
-**Look at "UNEXPECTED ERRORS" first.** The intent errors described under "One Bundle" are listed separately as expected. So are the "Unable to find a profile match" errors they cause in resources that refer to such a treatment.
+**Look at "UNEXPECTED ERRORS" first.** Two kinds of errors are listed separately as expected, together with the "Unable to find a profile match" errors they cause in resources that refer to them:
+
+- The intent errors described under "One Bundle".
+- 18 in situ codes in the dataset that ICD-O-3.2 doesn't list, see the open question in [MAPPING.md](MAPPING.md). You only get these with a server that has ICD-O-3.2, see below.
 
 | Option | What it does |
 |---|---|
 | `--limit 100` | Checks only the first 100 Bundles |
 | `--threads 4` | How many Bundles to check side by side. Default 4, each needs about 1 GB of memory |
+| `--tx URL` | Uses another terminology server |
 | `--no-tx` | Works without the terminology server, but then misses wrong codes |
 
 By default the program sends the codes, not the Bundles, to HL7's public terminology server, tx.fhir.org. With `--no-tx`, a SNOMED code that doesn't exist or isn't in the required value set gives no error. If the server fails to answer, the program asks again, and the summary says so if codes stayed unchecked.
+
+#### Checking the ICD-O-3 codes
+
+The map gives ICD-O-3 codes version 3.2, which tx.fhir.org doesn't have. With that server you get warnings that these codes can't be validated, and wrong ones aren't found. Health Samurai's server does have ICD-O-3.2:
+
+```
+java -cp validator_cli.jar BulkValidate.java data-output/bundles data-output/validation-icdo \
+  --tx https://tx-sandbox.health-samurai.io/fhir
+```
+
+It is a sandbox, so it may change or disappear. That's why it isn't the default. Bundles made before the map had the version (28 December 2026) give false errors there, such as "Unknown code 'C50.8'": make them again with step 5.
 
 All 60,000 Bundles took 12 minutes with four threads on another computer (4 cores, 28 December 2026). None had unexpected errors. Some had only the expected intent errors.
 

@@ -190,9 +190,11 @@ group Profile(source url : string, target res : Resource) {
 }
 
 // ICD-O-3 topography with dot: C504 -> C50.4. The first coding is what the ECCDM requires.
+// Version 3.2: the NKR catalogue states it for morf (see Histology), here it is an assumption. See MAPPING.md.
 group PrimarySiteCode(source src : NkrRow, target cc : CodeableConcept) {
   src.topo_sublok as t -> cc.coding as c then {
     t -> c.system = 'http://terminology.hl7.org/CodeSystem/icd-o-3',
+         c.version = '3.2',
          c.code = evaluate(t, $this.substring(0, 3) + '.' + $this.substring(3)) "code";
   } "coding";
 }
@@ -301,7 +303,8 @@ group Histology(source src : NkrRow, source pid : string, source cid : string, s
   src -> obs.focus as r then RefCondition(cid, r) "focus";
   src -> obs.effective = create('dateTime') as d, d.value = evaluate(src, %dx.toString()) "effective";
   src.morf as m -> obs.value = create('CodeableConcept') as v, v.coding as c,
-         c.system = 'http://terminology.hl7.org/CodeSystem/icd-o-3' then {
+         c.system = 'http://terminology.hl7.org/CodeSystem/icd-o-3',
+         c.version = '3.2' then {
     src.gedrag as g -> c.code = append(m, '/', g) "behaviour";
   } "morphology";
 }
@@ -309,7 +312,10 @@ group Histology(source src : NkrRow, source pid : string, source cid : string, s
 // ----------------------------------------------------------------------------------------------
 // Observation: cTNM / pTNM (ObservationCancerStage)
 //   code / component codes: LOINC TNM codes as used by mCODE (the IG example uses deprecated PhenX codes)
-//   values: UICC notation in a placeholder code system; edition = TNM7 for 2010-2016, TNM8 from 2017
+//   values: the UICC codes of SNOMED CT, plus the full UICC notation (e.g. "pN0(i+)(sn)") as text. The text matters where
+//     SNOMED CT has no exact code: pN0(sn) and pN0(i+)(sn) get the code without "(sn)", pM0 and MX get text only.
+//   method: edition = TNM7 for 2010-2016, TNM8 from 2017. SNOMED CT has a code for the 8th edition but not for the 7th,
+//     which therefore keeps a placeholder code.
 // ----------------------------------------------------------------------------------------------
 group StageCommon(source src : NkrRow, source pid : string, source cid : string, source dx : date, target obs : Observation) {
   src -> append('http://hl7.eu/fhir/cancer-common/StructureDefinition/observation-cancer-stage-eu-ccm') as url then Profile(url, obs) "profile";
@@ -318,13 +324,19 @@ group StageCommon(source src : NkrRow, source pid : string, source cid : string,
   src -> obs.focus as r then RefCondition(cid, r) "focus";
   src -> obs.effective = create('dateTime') as d, d.value = evaluate(src, %dx.toString()) "effective";
   src where incjr < 2017 -> obs.method = cc('https://iknl.nl/fhir/CodeSystem/tnm-edition', 'UICC-TNM7', 'UICC TNM 7th edition') "tnm7";
-  src where incjr >= 2017 -> obs.method = cc('https://iknl.nl/fhir/CodeSystem/tnm-edition', 'UICC-TNM8', 'UICC TNM 8th edition') "tnm8";
+  src where incjr >= 2017 -> obs.method = cc('http://snomed.info/sct', '1354771000', 'UICC TNM Classification of Malignant Tumours 8th edition') "tnm8";
 }
 
-group StageComponent(source v : code, source loinc : string, source display : string, source mapUrl : string, target obs : Observation) {
+group TnmValue(source v : code, source mapUrl : string, source text : string, target value : CodeableConcept) {
+  // no SNOMED CT code for these: text only
+  text where ($this != 'pM0' and $this != 'pMX' and $this != 'cMX') -> value.coding = translate(v, mapUrl, 'Coding') "coding";
+  v -> value.text = text "text";
+}
+
+group StageComponent(source v : code, source loinc : string, source display : string, source mapUrl : string, source text : string, target obs : Observation) {
   v -> obs.component as comp then {
     v -> comp.code = cc('http://loinc.org', loinc, display) "code";
-    v -> comp.value = translate(v, mapUrl, 'CodeableConcept') "value";
+    v -> comp.value = create('CodeableConcept') as value then TnmValue(v, mapUrl, text, value) "value";
   } "component";
 }
 
@@ -336,13 +348,19 @@ group ClinicalStage(source src : NkrRow, source pid : string, source cid : strin
          ext.value = cc('http://snomed.info/sct', '260998006', 'Clinical staging (qualifier value)') "clinOrPath";
   // stage group: skip M (= TNM not recorded), X and NVT
   src.cstadium as s where (s != 'M' and s != 'X' and s != 'NVT')
-      -> obs.value = translate(s, 'https://iknl.nl/fhir/ConceptMap/nkr-tnm-stage-to-uicc', 'CodeableConcept') "stageGroup";
-  src.ct as v -> append('21905-5') as loinc, append('Primary tumor.clinical [Class] Cancer') as display, append('https://iknl.nl/fhir/ConceptMap/nkr-tnm-t-to-uicc') as mapUrl
-      then StageComponent(v, loinc, display, mapUrl, obs) "T";
-  src.cn as v -> append('21906-3') as loinc, append('Regional lymph nodes.clinical [Class] Cancer') as display, append('https://iknl.nl/fhir/ConceptMap/nkr-tnm-n-to-uicc') as mapUrl
-      then StageComponent(v, loinc, display, mapUrl, obs) "N";
-  src.cm as v -> append('21907-1') as loinc, append('Distant metastases.clinical [Class] Cancer') as display, append('https://iknl.nl/fhir/ConceptMap/nkr-tnm-m-to-uicc') as mapUrl
-      then StageComponent(v, loinc, display, mapUrl, obs) "M";
+      -> append('https://iknl.nl/fhir/ConceptMap/nkr-tnm-stage-to-snomed') as mapUrl,
+         evaluate(s, $this.replace('1', 'I').replace('2', 'II').replace('3', 'III').replace('4', 'IV')) as text,
+         obs.value = create('CodeableConcept') as value
+      then TnmValue(s, mapUrl, text, value) "stageGroup";
+  src.ct as v -> append('21905-5') as loinc, append('Primary tumor.clinical [Class] Cancer') as display, append('https://iknl.nl/fhir/ConceptMap/nkr-ct-to-snomed') as mapUrl,
+         evaluate(v, 'cT' + iif($this = 'X', 'X', $this.lower().replace('1m', '1mi'))) as text
+      then StageComponent(v, loinc, display, mapUrl, text, obs) "T";
+  src.cn as v -> append('21906-3') as loinc, append('Regional lymph nodes.clinical [Class] Cancer') as display, append('https://iknl.nl/fhir/ConceptMap/nkr-cn-to-snomed') as mapUrl,
+         evaluate(v, 'cN' + iif($this = 'X', 'X', $this.replace('S', '').lower().replace('0i', '0(i+)').replace('1m', '1mi')) + iif($this.endsWith('S'), '(sn)', '')) as text
+      then StageComponent(v, loinc, display, mapUrl, text, obs) "N";
+  src.cm as v -> append('21907-1') as loinc, append('Distant metastases.clinical [Class] Cancer') as display, append('https://iknl.nl/fhir/ConceptMap/nkr-cm-to-snomed') as mapUrl,
+         evaluate(v, 'cM' + $this) as text
+      then StageComponent(v, loinc, display, mapUrl, text, obs) "M";
 }
 
 group PathologicalStage(source src : NkrRow, source pid : string, source cid : string, source dx : date, target obs : Observation) {
@@ -355,13 +373,19 @@ group PathologicalStage(source src : NkrRow, source pid : string, source cid : s
       -> obs.extension as ext, ext.url = 'http://hl7.eu/fhir/cancer-common/StructureDefinition/cancer-stage-evidence-reference-surgery',
          ext.value = create('Reference') as r, r.reference = append('Procedure/', cid, '-surgery') "evidenceSurgery";
   src.pstadium as s where (s != 'M' and s != 'X' and s != 'NVT')
-      -> obs.value = translate(s, 'https://iknl.nl/fhir/ConceptMap/nkr-tnm-stage-to-uicc', 'CodeableConcept') "stageGroup";
-  src.pt as v -> append('21899-0') as loinc, append('Primary tumor.pathology Cancer') as display, append('https://iknl.nl/fhir/ConceptMap/nkr-tnm-t-to-uicc') as mapUrl
-      then StageComponent(v, loinc, display, mapUrl, obs) "T";
-  src.pn as v -> append('21900-6') as loinc, append('Regional lymph nodes.pathology [Class] Cancer') as display, append('https://iknl.nl/fhir/ConceptMap/nkr-tnm-n-to-uicc') as mapUrl
-      then StageComponent(v, loinc, display, mapUrl, obs) "N";
-  src.pm as v -> append('21901-4') as loinc, append('Distant metastases.pathology Cancer') as display, append('https://iknl.nl/fhir/ConceptMap/nkr-tnm-m-to-uicc') as mapUrl
-      then StageComponent(v, loinc, display, mapUrl, obs) "M";
+      -> append('https://iknl.nl/fhir/ConceptMap/nkr-tnm-stage-to-snomed') as mapUrl,
+         evaluate(s, $this.replace('1', 'I').replace('2', 'II').replace('3', 'III').replace('4', 'IV')) as text,
+         obs.value = create('CodeableConcept') as value
+      then TnmValue(s, mapUrl, text, value) "stageGroup";
+  src.pt as v -> append('21899-0') as loinc, append('Primary tumor.pathology Cancer') as display, append('https://iknl.nl/fhir/ConceptMap/nkr-pt-to-snomed') as mapUrl,
+         evaluate(v, 'pT' + iif($this = 'X', 'X', $this.lower().replace('1m', '1mi'))) as text
+      then StageComponent(v, loinc, display, mapUrl, text, obs) "T";
+  src.pn as v -> append('21900-6') as loinc, append('Regional lymph nodes.pathology [Class] Cancer') as display, append('https://iknl.nl/fhir/ConceptMap/nkr-pn-to-snomed') as mapUrl,
+         evaluate(v, 'pN' + iif($this = 'X', 'X', $this.replace('S', '').lower().replace('0i', '0(i+)').replace('1m', '1mi')) + iif($this.endsWith('S'), '(sn)', '')) as text
+      then StageComponent(v, loinc, display, mapUrl, text, obs) "N";
+  src.pm as v -> append('21901-4') as loinc, append('Distant metastases.pathology Cancer') as display, append('https://iknl.nl/fhir/ConceptMap/nkr-pm-to-snomed') as mapUrl,
+         evaluate(v, 'pM' + $this) as text
+      then StageComponent(v, loinc, display, mapUrl, text, obs) "M";
 }
 
 // ----------------------------------------------------------------------------------------------

@@ -10,7 +10,7 @@ The mapping runs as five steps, with FML doing all the FHIR shaping and ConceptM
 
 1. **Source logical model.** `NkrBreastSyntheticRow.fsh` declares the 46 columns (plus an optional `incdat` for real NKR extracts) as a FHIR logical model, so FML can address them as `src.later`, `src.ct` and so on.
 2. **Pre-processing.** `preprocess.py` turns each xlsx row into one JSON instance of that model: blanks and NA are dropped, `"2.0"` becomes `"2"`, counts become integers. FML cannot read xlsx, and the mixed text/number storage would otherwise break every `where v = '1'` test.
-3. **ConceptMaps.** `NkrConceptMaps.fsh` holds 13 maps (sex, vital status, laterality, behaviour, grade, ER/PR, HER2, surgery code, T, N, M, stage group). The map calls them with `translate()`, so terminology lives outside the transform and can be reviewed by coders.
+3. **ConceptMaps.** `NkrConceptMaps.fsh` holds 16 maps (sex, vital status, laterality, behaviour, grade, ER/PR, HER2, surgery code, clinical and pathological T, N and M, stage group). The map calls them with `translate()`, so terminology lives outside the transform and can be reviewed by coders.
 4. **StructureMap.** `NkrBreastToEccdm.map` turns one row into one transaction Bundle with PUT entries and deterministic ids (`Patient/FAKE-PATIENT-4`, `Condition/FAKE-EPISODE-4`, `Procedure/FAKE-EPISODE-4-chemo-pre`), so reloading is idempotent. Underscores are replaced because FHIR ids may not contain them.
 5. **Validate.** Run `$transform` per row, then validate each Bundle against the cancer-common IG built from the branch. Expect errors for patients whose treatment intent is unknown (see Gaps).
 
@@ -37,14 +37,14 @@ Every column of the synthetic file, with where it lands in the ECCDM and how wel
 | `morf` | ObservationHistologyBehaviour.valueCodeableConcept | ICD-O-3 morf/gedrag, e.g. 8500/3 | Mapped |
 | `gedrag` | Histology value suffix; Condition.code | Behaviour 3 to SNOMED 254837009, 2 to 189336000 | Mapped |
 | `diffgrad` | Condition.stage.type + stage.summary (ECCDM grade pattern) | SNOMED 895467003 Nottingham grade; 1-3 to 1287024003/5/6; 9 omitted | Mapped |
-| `ct` | Clinical stage Observation, component T (LOINC 21905-5) | ConceptMap NKR to UICC notation (1C to T1c, IS to Tis, 1M to T1mi) | Mapped |
-| `cn` | Clinical stage component N (LOINC 21906-3) | ConceptMap (0I to N0(i+)) | Mapped |
-| `cm` | Clinical stage component M (LOINC 21907-1); also intent heuristic | ConceptMap 0/1/X | Mapped |
-| `pt` | Pathological stage component T (LOINC 21899-0) | Same T ConceptMap | Mapped |
-| `pn` | Pathological stage component N (LOINC 21900-6) | ConceptMap; S suffix to (sn), I to (i+), M to mi | Mapped |
-| `pm` | Pathological stage component M (LOINC 21901-4) | Same M ConceptMap | Mapped |
+| `ct` | Clinical stage Observation, component T (LOINC 21905-5) | ConceptMap to SNOMED UICC codes, UICC notation as text (1C to cT1c, IS to cTis, 1M to cT1mi) | Mapped |
+| `cn` | Clinical stage component N (LOINC 21906-3) | ConceptMap to SNOMED UICC codes (0I to cN0(i+)) | Mapped |
+| `cm` | Clinical stage component M (LOINC 21907-1); also intent heuristic | ConceptMap 0/1 to SNOMED cM0/cM1; X as text only | Mapped |
+| `pt` | Pathological stage component T (LOINC 21899-0) | ConceptMap to SNOMED UICC codes for pT | Mapped |
+| `pn` | Pathological stage component N (LOINC 21900-6) | ConceptMap to SNOMED UICC codes; S suffix to (sn), I to (i+), M to mi. pN0(sn) and pN0(i+)(sn) have no exact code | Mapped |
+| `pm` | Pathological stage component M (LOINC 21901-4) | ConceptMap 1 to SNOMED pM1; 0 and X as text only | Mapped |
 | `stadium` | (not used) | Combined best stage has no ECCDM home; type is Clinical or Pathological only | Gap |
-| `cstadium` | Clinical stage Observation.value (code LOINC 21908-9) | ConceptMap 1A to IA etc.; M, X, NVT omitted | Mapped |
+| `cstadium` | Clinical stage Observation.value (code LOINC 21908-9) | ConceptMap to SNOMED UICC codes (1A to IA); M, X, NVT omitted | Mapped |
 | `pstadium` | Pathological stage Observation.value (code LOINC 21902-2) | Same ConceptMap | Mapped |
 | `ond_lymf` | Base Observation LOINC 21894-1 (optional) | Integer; 98/99 skipped, meaning to confirm | Outside ECCDM |
 | `pos_lymf` | Base Observation LOINC 21893-3 (optional) | Integer; 98/99 skipped | Outside ECCDM |
@@ -75,13 +75,13 @@ NKR stores mostly ICD-O-3 and its own short codes; the ECCDM expects ICD-O-3 for
 
 | Topic | NKR form | FHIR form | Notes |
 | --- | --- | --- | --- |
-| Topography | `C504` | ICD-O-3 `C50.4`, system `http://terminology.hl7.org/CodeSystem/icd-o-3` | Dot inserted with FHIRPath `substring` |
-| Morphology and behaviour | `morf` 8500, `gedrag` 3 | ICD-O-3 `8500/3` | Same system URI as topography, as in the IG examples |
+| Topography | `C504` | ICD-O-3 `C50.4`, system `http://terminology.hl7.org/CodeSystem/icd-o-3`, version `3.2` | Dot inserted with FHIRPath `substring`. The version is partly an assumption, see Open design choices |
+| Morphology and behaviour | `morf` 8500, `gedrag` 3 | ICD-O-3 `8500/3` | Same system URI and version as topography; the IG examples use this URI without a version |
 | Condition code | `gedrag` | SNOMED 254837009 Malignant neoplasm of breast, 189336000 Carcinoma in situ of breast | ECCDM leaves Condition.code open; chosen so the Condition is meaningful on its own |
 | Grade | `diffgrad` 1-3 | SNOMED 1287024003 / 1287025002 / 1287026001 Nottingham combined grade 1/2/3 | Grading system SNOMED 895467003; the IG example uses generic 277457005 with text "G3" |
-| TNM categories | `1C`, `IS`, `1M`, `4D`, `0IS`, `1AS` | UICC notation `T1c`, `Tis`, `T1mi`, `T4d`, `N0(i+)(sn)`, `N1a(sn)` | Placeholder code system `https://iknl.nl/fhir/CodeSystem/tnm-uicc`: UICC TNM has no official FHIR URI, and the SNOMED TNM concepts are AJCC-specific |
-| TNM edition | from `incjr` | Observation.method: UICC TNM 7 for 2010-2016, TNM 8 from 2017 | Edition switch date is an assumption to confirm |
-| Stage group | `1A`, `3C`, `M` | `IA`, `IIIC`; `M`, `X`, `NVT` produce no value | `M` means TNM not recorded |
+| TNM categories | `1C`, `IS`, `1M`, `4D`, `0IS`, `1AS` | SNOMED UICC codes, e.g. 1352973007 cT1c, 1352537006 pT1c, 1352615005 pN1a(sn), with the UICC notation as `text` | Subtypes of 1352503003 in the international edition. Clinical and pathological categories have different codes. No exact code for some values, see below |
+| TNM edition | from `incjr` | Observation.method: UICC TNM 7 for 2010-2016, TNM 8 from 2017 | SNOMED 1354771000 for the 8th edition. SNOMED has no code for the 7th, which keeps the placeholder system `https://iknl.nl/fhir/CodeSystem/tnm-edition`. Edition switch date is an assumption to confirm |
+| Stage group | `1A`, `3C`, `M` | SNOMED UICC codes, e.g. 1352843004 IA, 1352848008 IIIC; `M`, `X`, `NVT` produce no value | Same codes for clinical and pathological stage. `M` means TNM not recorded |
 | Stage codes | none | LOINC 21908-9 / 21902-2 stage group, 21905-5 / 21906-3 / 21907-1 clinical T/N/M, 21899-0 / 21900-6 / 21901-4 pathological T/N/M | The IG example uses deprecated PhenX LOINC codes (67204-8 etc.) |
 | Laterality | `later` 1/2/4 | SNOMED 7771000 Left, 24028007 Right, 51440002 Right and left | 3 (medial), 9, X have no breast meaning and are dropped |
 | Vital status | `vit_stat` 0/1 | SNOMED 438949009 Alive, 419099009 Dead | Matches DeadOrAliveVS |
@@ -90,6 +90,21 @@ NKR stores mostly ICD-O-3 and its own short codes; the ECCDM expects ICD-O-3 for
 | Surgery | `131C50`, `141C50` | 64368001 Excision of part of breast, 1231734007 Excision of breast | Inferred from the code prefix and the reconstruction rate (higher with 141C50 than with 131C50); confirm with the NKR verrichtingen list |
 | Axillary procedures | `swk`, `okd`, `mari` | 396487001 Sentinel lymph node biopsy, 234262008 Excision of axillary lymph node, MARI as text |  |
 | Receptors | ER/PR 0/1, HER2 0-3 | SNOMED 260385009 Negative, 10828004 Positive, 42425007 Equivocal | HER2 0 and 1+ both Negative; IHC score is lost unless kept as a second coding |
+
+### TNM: UICC, and values without an exact code
+
+The map uses UICC TNM because the NKR does. [A study of NKR breast cancer data](https://pmc.ncbi.nlm.nih.gov/articles/PMC8048677) says that stage was categorised with the UICC TNM classification, in the edition valid at the date of diagnosis. SNOMED CT has separate codes for UICC and AJCC, and the Dutch [TNM building block (zib)](https://www.zibs.nl/wiki/TNMTumorClassificatie-v4.1%282024NL%29) allows both.
+
+Every TNM value also carries its full notation in `CodeableConcept.text`. That matters for the values in the NKR codebook that SNOMED CT has no exact UICC code for:
+
+| Value | What the map sends |
+| --- | --- |
+| pN0(sn) | Code for pN0, text `pN0(sn)` |
+| pN0(i+)(sn), cN0(i+)(sn) | Code for N0(i+), text with `(sn)` |
+| cN1mi(sn), cN1b(sn), cN1c(sn), cN2a(sn) | Code without `(sn)`, text with `(sn)` |
+| pM0, cMX, pMX | Text only |
+
+A system that reads only the codes therefore can't see that these N0 results come from a sentinel node procedure. The procedure itself is in the Bundle when `swk` is 1.
 
 ## Gaps and issues in the ECCDM profiles
 
@@ -137,12 +152,15 @@ Each choice below has a default already built into the draft map; changing it is
 | Laterality | EU core BodyStructure + core `bodySite` extension | SNOMED left/right breast as a second bodySite |
 | Treatment code 3 (pre- and post-op) | Two Procedures, one per setting | One Procedure with setting absent |
 | Treatment code 4 (no surgery) | Setting absent | Map to "Alone" (229803000), which is not quite the same thing |
-| TNM value system | Placeholder `tnm-uicc` code system, UICC notation | SNOMED TNM concepts (AJCC-flavoured); or text only |
+| ICD-O-3 version | 3.2 on every site and morphology code. The [NKR catalogue](https://as-nkr-catalogus-2023-prod.azurewebsites.net/Borst_EN.html) states 3.2 for `morf`. For `gedrag` it gives no version and for `topo_sublok` only ICD-O-3, so there 3.2 is an assumption | Another version, or none; without a version, a terminology server may check against an incomplete older list |
+| TNM values without an exact SNOMED code | The code without “(sn)” plus the full notation as text; pM0 and MX as text only | Add the NKR code as a second coding, or ask SNOMED International for the missing codes |
 | Items outside the ECCDM | Base Observations in the same Bundle (group `OutsideEccdm`) | Drop them, or profile them later with mCODE-like EU profiles |
 | Pre-processing vs FML | Normalisation in Python, all FHIR logic in FML | Do the "2.0" to "2" cleanup in FML too (harder to read) |
 | Identifier systems | `https://iknl.nl/fhir/NamingSystem/nkr-patient-key` and `nkr-episode-key` | Whatever IKNL already uses in its OMOP or FHIR work |
 
 Facts to confirm with the NKR codebook (not in the public catalogue): the meaning of `tumsoort` 501300 / 502200 / 503200 (data suggests invasive, DCIS and another in-situ type), `uitgebr_chir_code` 132C50, 142C50, 190000, 315000, `her2_stat` code 4, and codes 98 / 99 in `ond_lymf` and `pos_lymf`.
+
+**Open question: in situ codes that ICD-O-3.2 doesn't list.** The dataset combines 18 morphologies with behaviour 2 (in situ), while ICD-O-3.2 lists them only with other behaviours: 8000/2, 8200/2, 8211/2, 8260/2, 8401/2, 8480/2, 8481/2, 8510/2, 8521/2, 8523/2, 8524/2, 8540/2, 8541/2, 8543/2, 8575/2, 8980/2, 8982/2 and 8983/2. ICD-O-3.1 doesn't list them either. Does the NKR use these combinations, or do they come from making the data synthetic? They may be valid: as far as we know, ICD-O's coding rules allow a behaviour code that isn't listed for a morphology (to confirm). The map passes them on unchanged. All other ICD-O-3 codes in the dataset are in 3.2.
 
 ## Files and how to run them
 
@@ -151,8 +169,8 @@ The map is in `input/maps/`, the FSH files are in `input/fsh/` and `preprocess.p
 | File | What it is |
 | --- | --- |
 | `NkrBreastSyntheticRow.fsh` | Source logical model, 47 elements, with code meanings in the short descriptions |
-| `NkrConceptMaps.fsh` | 13 ConceptMaps as FSH instances |
-| `NkrBreastToEccdm.map` | The StructureMap in FML (about 580 lines, 33 groups) |
+| `NkrConceptMaps.fsh` | 16 ConceptMaps as FSH instances |
+| `NkrBreastToEccdm.map` | The StructureMap in FML (about 610 lines, 34 groups) |
 | `preprocess.py` | xlsx to one JSON instance per row |
 | `sample-rows/` | The first 4 rows already converted (not in git) |
 
@@ -166,6 +184,8 @@ A good row to check is one with a lumpectomy, a sentinel node procedure and post
 
 - [NKR data catalogue, breast (code lists)](https://as-nkr-catalogus-2023-prod.azurewebsites.net/Borst_EN.html)
 - [NKR data catalogue, stomach-oesophagus (shared code lists: vital status, basis of diagnosis, grade)](https://as-nkr-catalogus-2023-prod.azurewebsites.net/MaagSlokdarm_EN.html)
+- [Study of NKR breast cancer data that names UICC TNM (PMC8048677)](https://pmc.ncbi.nlm.nih.gov/articles/PMC8048677)
+- [Dutch TNM building block (zib) TNMTumorClassificatie 4.1](https://www.zibs.nl/wiki/TNMTumorClassificatie-v4.1%282024NL%29)
 - [IKNL synthetic dataset page](https://iknl.nl/nkr/cijfers-op-maat/synthetische-dataset)
 - [hl7-eu/cancer-common, branch fhir-profiles-initial](https://github.com/hl7-eu/cancer-common/tree/fhir-profiles-initial), commit 88c1708 (2026-11-20)
 - [HL7 Europe Base and Core, laterality value set](https://build.fhir.org/ig/hl7-eu/base/en/ValueSet-siteLaterality-eu.html); mapped against package hl7.fhir.eu.base 2.0.0
